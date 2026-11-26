@@ -157,6 +157,64 @@ TEST_CASE("Thread accepts ThreadOptions and still runs", "[thread]") {
   t.join();
 }
 
+#if !defined(OSP_PLATFORM_RTTHREAD) && !defined(OSP_PLATFORM_WINDOWS)
+TEST_CASE("Thread rejects an invalid POSIX stack size without running", "[thread]") {
+  std::atomic<bool> ran{false};
+  osp::ThreadOptions opts;
+  opts.stack_size = 1U;
+  osp::Thread thread;
+  REQUIRE_FALSE(thread.Start(opts, [&ran]() { ran.store(true, std::memory_order_release); }));
+  REQUIRE_FALSE(thread.joinable());
+  REQUIRE_FALSE(ran.load(std::memory_order_acquire));
+  REQUIRE(thread.Start([&ran]() { ran.store(true, std::memory_order_release); }));
+  thread.join();
+  REQUIRE(ran.load(std::memory_order_acquire));
+}
+
+TEST_CASE("Thread applies a POSIX stack size", "[thread]") {
+  osp::ThreadOptions opts;
+  opts.stack_size = 1024U * 1024U;
+  std::atomic<bool> ran{false};
+#if defined(OSP_PLATFORM_LINUX)
+  std::atomic<size_t> stack_size{0U};
+#endif
+  osp::Thread thread;
+  REQUIRE(thread.Start(opts, [&]() {
+#if defined(OSP_PLATFORM_LINUX)
+    pthread_attr_t attr;
+    if (0 == pthread_getattr_np(pthread_self(), &attr)) {
+      size_t size = 0U;
+      if (0 == pthread_attr_getstacksize(&attr, &size)) {
+        stack_size.store(size, std::memory_order_release);
+      }
+      (void)pthread_attr_destroy(&attr);
+    }
+#endif
+    ran.store(true, std::memory_order_release);
+  }));
+  thread.join();
+  REQUIRE(ran.load(std::memory_order_acquire));
+#if defined(OSP_PLATFORM_LINUX)
+  REQUIRE(stack_size.load(std::memory_order_acquire) == opts.stack_size);
+#endif
+}
+
+#if defined(OSP_PLATFORM_LINUX)
+TEST_CASE("Thread rejects an unavailable POSIX affinity before running", "[thread]") {
+  cpu_set_t cpus;
+  CPU_ZERO(&cpus);
+  osp::ThreadOptions opts;
+  opts.cpu_set = &cpus;
+  opts.cpu_set_size = sizeof(cpus);
+  std::atomic<bool> ran{false};
+  osp::Thread thread;
+  REQUIRE_FALSE(thread.Start(opts, [&ran]() { ran.store(true, std::memory_order_release); }));
+  REQUIRE_FALSE(thread.joinable());
+  REQUIRE_FALSE(ran.load(std::memory_order_acquire));
+}
+#endif
+#endif
+
 // ============================================================================
 // SBO / fixed storage usage (worker_pool alignment)
 // ============================================================================

@@ -25,7 +25,7 @@
 /**
  * @file osp/thread.hpp
  * @brief osp::Thread - cross-platform thread abstraction.
- * std::thread on Linux/Windows, rt_thread_create on RT-Thread. RT-Thread join()
+ * pthread on POSIX, std::thread on Windows, rt_thread_create on RT-Thread. RT-Thread join()
  * uses a semaphore because the idle thread reclaims exited TCBs (no
  * rt_thread_delete). Platform actions are selected at compile time through the
  * ops policy (template parameter), keeping the public osp::Thread API intact.
@@ -36,6 +36,10 @@
 
 #include "osp/platform.hpp"
 #include "osp/vocabulary.hpp"
+
+#if !defined(OSP_PLATFORM_RTTHREAD) && !defined(OSP_PLATFORM_WINDOWS)
+#define OSP_THREAD_POSIX_CHECKED_START 1
+#endif
 
 #include <cstdint>
 
@@ -87,6 +91,8 @@ using ThreadCallable = osp::FixedFunction<void(), kThreadCallableBufSize>;
 /**
  * @brief Thread creation parameters.
  * Fields a platform does not support are ignored rather than rejected.
+ * POSIX Start fails before invoking the callable if stack, scheduling,
+ * affinity or Linux thread-name configuration fails.
  */
 struct ThreadOptions {
   osp::FixedString<16> name{"osp"};  ///< RT-Thread truncates to RT_NAME_MAX (8).
@@ -112,34 +118,74 @@ struct ThreadOptions {
 
 /**
  * @brief POSIX thread strategy (Linux/macOS).
- * Creation via std::thread; scheduling/affinity via pthread_*.
+ * Creation, stack configuration, scheduling and affinity via pthread_*.
  */
 struct PosixThreadOps {
   PosixThreadOps() noexcept = default;
   PosixThreadOps(const PosixThreadOps&) = delete;
   PosixThreadOps& operator=(const PosixThreadOps&) = delete;
-  PosixThreadOps(PosixThreadOps&& other) noexcept = default;
-  PosixThreadOps& operator=(PosixThreadOps&& other) noexcept = default;
+  PosixThreadOps(PosixThreadOps&& other) noexcept { Swap(other); }
+  PosixThreadOps& operator=(PosixThreadOps&& other) noexcept {
+    if (this != &other) {
+      OSP_ASSERT(!joinable_);
+      Swap(other);
+    }
+    return *this;
+  }
 
   template <typename F>
   bool Start(const ThreadOptions& opts, F&& fn) noexcept {
-    using Decay = typename std::decay<F>::type;
-    native_ = std::thread([opts, fn = Decay(std::forward<F>(fn))]() mutable {
-      ApplyOptions(opts);
-      fn();
-    });
-    return true;
+    pthread_attr_t attr;
+    if (0 != pthread_attr_init(&attr)) {
+      return false;
+    }
+    if ((opts.stack_size != 0U) && (0 != pthread_attr_setstacksize(&attr, opts.stack_size))) {
+      (void)pthread_attr_destroy(&attr);
+      return false;
+    }
+    StartContext context{ThreadCallable(std::forward<F>(fn)), opts};
+    if (0 != pthread_mutex_init(&context.mutex, nullptr)) {
+      (void)pthread_attr_destroy(&attr);
+      return false;
+    }
+    if (0 != pthread_cond_init(&context.cond, nullptr)) {
+      (void)pthread_mutex_destroy(&context.mutex);
+      (void)pthread_attr_destroy(&attr);
+      return false;
+    }
+    (void)pthread_mutex_lock(&context.mutex);
+    const int result = pthread_create(&native_, &attr, &PosixThreadOps::Entry, &context);
+    (void)pthread_attr_destroy(&attr);
+    if (0 == result) {
+      while (!context.ready) {
+        (void)pthread_cond_wait(&context.cond, &context.mutex);
+      }
+      joinable_ = true;
+    }
+    const bool started = (0 == result) && context.configured;
+    (void)pthread_mutex_unlock(&context.mutex);
+    (void)pthread_cond_destroy(&context.cond);
+    (void)pthread_mutex_destroy(&context.mutex);
+    if ((0 == result) && !started) {
+      Join();
+    }
+    return started;
   }
 
   void Join() noexcept {
-    if (native_.joinable()) {
-      native_.join();
+    if (joinable_) {
+      if (0 == pthread_join(native_, nullptr)) {
+        joinable_ = false;
+      }
     }
   }
 
-  [[nodiscard]] bool Joinable() const noexcept { return native_.joinable(); }
+  [[nodiscard]] bool Joinable() const noexcept { return joinable_; }
 
-  void Swap(PosixThreadOps& other) noexcept { native_.swap(other.native_); }
+  void Swap(PosixThreadOps& other) noexcept {
+    std::swap(native_, other.native_);
+    std::swap(joinable_, other.joinable_);
+  }
 
   /**
    * @brief Stable numeric id of the calling thread.
@@ -154,25 +200,55 @@ struct PosixThreadOps {
 #endif
   }
 
-  static void ApplyOptions(const ThreadOptions& opts) noexcept {
+  static bool ApplyOptions(const ThreadOptions& opts) noexcept {
+    bool ok = true;
     if (opts.priority > 0) {
       struct sched_param param{};
       param.sched_priority = (opts.priority > 99) ? 99 : opts.priority;
-      (void)pthread_setschedparam(pthread_self(), SCHED_FIFO, &param);
+      ok = (0 == pthread_setschedparam(pthread_self(), SCHED_FIFO, &param));
     } else if (opts.priority < 0) {
       struct sched_param param{};
       param.sched_priority = 0;
-      (void)pthread_setschedparam(pthread_self(), SCHED_IDLE, &param);
+      ok = (0 == pthread_setschedparam(pthread_self(), SCHED_IDLE, &param));
     }
 #if defined(OSP_PLATFORM_LINUX)
     if (opts.cpu_set != nullptr && opts.cpu_set_size > 0U) {
-      (void)pthread_setaffinity_np(pthread_self(), opts.cpu_set_size, opts.cpu_set);
+      ok = (0 == pthread_setaffinity_np(pthread_self(), opts.cpu_set_size, opts.cpu_set)) && ok;
+    }
+    if (!opts.name.empty()) {
+      ok = (0 == pthread_setname_np(pthread_self(), opts.name.c_str())) && ok;
     }
 #endif
+    return ok;
   }
 
  private:
-  std::thread native_;
+  struct StartContext {
+    ThreadCallable fn;
+    ThreadOptions opts;
+    pthread_mutex_t mutex{};
+    pthread_cond_t cond{};
+    bool ready{false};
+    bool configured{false};
+  };
+
+  static void* Entry(void* arg) noexcept {
+    auto* context = static_cast<StartContext*>(arg);
+    (void)pthread_mutex_lock(&context->mutex);
+    ThreadCallable fn(std::move(context->fn));
+    const bool configured = ApplyOptions(context->opts);
+    context->configured = configured;
+    context->ready = true;
+    (void)pthread_cond_signal(&context->cond);
+    (void)pthread_mutex_unlock(&context->mutex);
+    if (configured) {
+      fn();
+    }
+    return nullptr;
+  }
+
+  pthread_t native_{};
+  bool joinable_{false};
 };
 
 #elif defined(OSP_PLATFORM_RTTHREAD)
