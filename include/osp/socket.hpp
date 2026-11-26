@@ -182,6 +182,17 @@ inline SocketHandle Accept(SocketHandle fd, sockaddr* addr, socklen_t* len) noex
 #endif
 }
 
+// Atomic accept with SOCK_NONBLOCK/SOCK_CLOEXEC on Linux; other backends fall
+// back to accept() and leave flag application to the caller.
+inline SocketHandle Accept4(SocketHandle fd, sockaddr* addr, socklen_t* len, int flags) noexcept {
+#if OSP_NET_BACKEND == 0 && defined(OSP_PLATFORM_LINUX)
+  return static_cast<SocketHandle>(::accept4(fd, addr, len, flags));
+#else
+  static_cast<void>(flags);
+  return Accept(fd, addr, len);
+#endif
+}
+
 inline int Connect(SocketHandle fd, const sockaddr* addr, socklen_t len) noexcept {
 #if OSP_NET_BACKEND == 1
   return lwip_connect(static_cast<int>(fd), addr, len);
@@ -916,6 +927,20 @@ class TcpListener {
     }
     socklen_t addr_len = client_addr.Size();
     SocketHandle client_fd = socket_api::Accept(fd_, client_addr.RawMut(), &addr_len);
+    if (client_fd < 0) {
+      return expected<TcpSocket, SocketError>::error(SocketError::kAcceptFailed);
+    }
+    return expected<TcpSocket, SocketError>::success(TcpSocket(client_fd));
+  }
+
+  // Linux: atomically accepts with SOCK_NONBLOCK/SOCK_CLOEXEC. On other
+  // backends the flags are ignored and the caller must apply them.
+  expected<TcpSocket, SocketError> Accept4(SocketAddress& client_addr, int flags) noexcept {
+    if (fd_ < 0) {
+      return expected<TcpSocket, SocketError>::error(SocketError::kInvalidFd);
+    }
+    socklen_t addr_len = client_addr.Size();
+    SocketHandle client_fd = socket_api::Accept4(fd_, client_addr.RawMut(), &addr_len, flags);
     if (client_fd < 0) {
       return expected<TcpSocket, SocketError>::error(SocketError::kAcceptFailed);
     }

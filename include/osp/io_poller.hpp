@@ -87,7 +87,7 @@ enum class PollerError : uint8_t { kCreateFailed, kAddFailed, kModifyFailed, kRe
 // Event Types
 // ============================================================================
 
-enum class IoEvent : uint8_t { kReadable = 0x01, kWritable = 0x02, kError = 0x04, kHangup = 0x08 };
+enum class IoEvent : uint8_t { kReadable = 0x01, kWritable = 0x02, kError = 0x04, kHangup = 0x08, kRdhup = 0x10 };
 
 inline constexpr uint8_t operator|(IoEvent a, IoEvent b) {
   return static_cast<uint8_t>(a) | static_cast<uint8_t>(b);
@@ -222,6 +222,11 @@ inline uint32_t IoEventToEpoll(uint8_t events) {
   if (events & static_cast<uint8_t>(IoEvent::kWritable)) {
     ep |= EPOLLOUT;
   }
+#if defined(EPOLLRDHUP)
+  if (events & static_cast<uint8_t>(IoEvent::kRdhup)) {
+    ep |= EPOLLRDHUP;
+  }
+#endif
   return ep;
 }
 
@@ -239,6 +244,11 @@ inline uint8_t EpollToIoEvent(uint32_t ep) {
   if (ep & EPOLLHUP) {
     ev |= static_cast<uint8_t>(IoEvent::kHangup);
   }
+#if defined(EPOLLRDHUP)
+  if (ep & EPOLLRDHUP) {
+    ev |= static_cast<uint8_t>(IoEvent::kRdhup);
+  }
+#endif
   return ev;
 }
 
@@ -309,7 +319,12 @@ inline expected<uint32_t, PollerError> IoPoller::Wait(PollResult* results, uint3
   const int32_t max_ev =
       static_cast<int32_t>(max_results < OSP_IO_POLLER_MAX_EVENTS ? max_results : OSP_IO_POLLER_MAX_EVENTS);
 
-  int32_t n = ::epoll_wait(poller_fd_, raw_events, max_ev, timeout_ms);
+  int32_t n = 0;
+  // EINTR is a normal condition for a signal-interrupted wait: retry instead
+  // of surfacing it as a backend failure (which would spin the loop).
+  do {
+    n = ::epoll_wait(poller_fd_, raw_events, max_ev, timeout_ms);
+  } while (n < 0 && EINTR == errno);
   if (n < 0) {
     return expected<uint32_t, PollerError>::error(PollerError::kWaitFailed);
   }

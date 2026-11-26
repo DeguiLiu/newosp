@@ -73,6 +73,15 @@ class EventLoop {
   /** @brief True when the backend poller and the wake pipe are usable. */
   bool IsValid() const noexcept { return poller_.IsValid() && 0 <= wake_fds_[0]; }
 
+  /**
+   * @brief True when Run() exited because the poll backend failed.
+   *
+   * A persistent wait failure is not recoverable inside the loop; Run()
+   * records it and returns so the owner can restart or shut down instead of
+   * spinning on a broken descriptor.
+   */
+  bool HasFailed() const noexcept { return failed_.load(std::memory_order_acquire); }
+
   // -----------------------------------------------------------------------
   // fd watchers (Run-thread only, libev ev_io equivalent)
   // -----------------------------------------------------------------------
@@ -172,6 +181,7 @@ class EventLoop {
   std::mutex fd_mutex_;
   std::mutex timer_mutex_;
   std::atomic<bool> stop_{false};
+  std::atomic<bool> failed_{false};
 };
 
 // ============================================================================
@@ -335,7 +345,11 @@ void EventLoop<Derived, MaxFds, MaxTimers>::Run() noexcept {
     if (stop_.load(std::memory_order_acquire)) {
       break;
     }
-    if (wr.has_value()) {
+    if (!wr.has_value()) {
+      failed_.store(true, std::memory_order_release);
+      break;
+    }
+    {
       const PollResult* results = poller_.Results();
       for (uint32_t i = 0U; i < wr.value(); ++i) {
         if (results[i].fd == wake_fds_[0]) {
@@ -356,6 +370,7 @@ void EventLoop<Derived, MaxFds, MaxTimers>::Stop() noexcept {
 
 template <typename Derived, uint32_t MaxFds, uint32_t MaxTimers>
 void EventLoop<Derived, MaxFds, MaxTimers>::ClearStop() noexcept {
+  failed_.store(false, std::memory_order_release);
   stop_.store(false, std::memory_order_release);
 }
 
